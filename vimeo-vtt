@@ -1,0 +1,564 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+VERSION="0.1.0"
+API_BASE_DEFAULT="https://api.vimeo.com"
+
+if [[ -t 1 ]]; then
+  RED=$'\033[0;31m'
+  GREEN=$'\033[0;32m'
+  YELLOW=$'\033[0;33m'
+  CYAN=$'\033[0;36m'
+  RESET=$'\033[0m'
+else
+  RED=""
+  GREEN=""
+  YELLOW=""
+  CYAN=""
+  RESET=""
+fi
+
+folder_id=""
+user_id="me"
+output_dir="vimeo-vtt"
+language="en"
+token=""
+token_env="VIMEO_ACCESS_TOKEN"
+token_file=""
+token_stdin=0
+interactive=0
+dry_run=0
+overwrite=0
+all_tracks=0
+per_page=100
+api_base="${VIMEO_API_BASE:-$API_BASE_DEFAULT}"
+keep_work_dir=0
+
+work_dir=""
+videos_file=""
+
+total_videos=0
+downloaded=0
+skipped=0
+failed=0
+
+usage() {
+  cat <<'EOF'
+Usage:
+  vimeo-vtt --folder-id ID [options]
+  vimeo-vtt --interactive
+
+Download VTT caption/subtitle files from every video in a Vimeo folder.
+
+Required:
+  -f, --folder-id ID       Vimeo folder/project ID.
+
+Common options:
+  -o, --output DIR         Output directory. Default: vimeo-vtt
+  -l, --language LANG      Caption language prefix. Default: en
+  -u, --user-id ID         Vimeo user ID. Default: me
+  -i, --interactive        Prompt for missing values.
+      --all-tracks         Download all caption/subtitle tracks.
+      --overwrite          Replace existing .vtt files.
+      --dry-run            Show what would be downloaded.
+
+Token options:
+      --token TOKEN        Vimeo access token. Avoid this in shared shell history.
+      --token-env NAME     Read token from env var. Default: VIMEO_ACCESS_TOKEN
+      --token-file FILE    Read token from a file.
+      --token-stdin        Read token from stdin.
+
+Advanced options:
+      --per-page N         Vimeo page size. Default: 100
+      --api-base URL       Vimeo API base URL. Default: https://api.vimeo.com
+      --keep-work-dir      Keep temporary API response files for debugging.
+  -h, --help               Show this help.
+      --version            Show version.
+
+Examples:
+  VIMEO_ACCESS_TOKEN=... vimeo-vtt --folder-id 123456789
+  vimeo-vtt --interactive
+  vimeo-vtt -f 123456789 -o ./captions -l ja --dry-run
+  op read 'op://Personal/Vimeo API/access_token' | vimeo-vtt -f 123456789 --token-stdin
+
+Note:
+  The op example uses the 1Password CLI to pass the token through stdin.
+  1Password is optional; env vars, token files, and interactive input also work.
+EOF
+}
+
+info() {
+  printf '%s\n' "$*"
+}
+
+warn() {
+  printf '%s%s%s\n' "$YELLOW" "$*" "$RESET" >&2
+}
+
+die() {
+  printf '%serror:%s %s\n' "$RED" "$RESET" "$*" >&2
+  exit 1
+}
+
+need_cmd() {
+  command -v "$1" >/dev/null 2>&1 || die "Required command not found: $1"
+}
+
+require_value() {
+  local option="$1"
+  local value="${2:-}"
+  [[ -n "$value" ]] || die "$option requires a value"
+}
+
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -f|--folder-id)
+        require_value "$1" "${2:-}"
+        folder_id="$2"
+        shift 2
+        ;;
+      -o|--output)
+        require_value "$1" "${2:-}"
+        output_dir="$2"
+        shift 2
+        ;;
+      -l|--language)
+        require_value "$1" "${2:-}"
+        language="$2"
+        shift 2
+        ;;
+      -u|--user-id)
+        require_value "$1" "${2:-}"
+        user_id="$2"
+        shift 2
+        ;;
+      -i|--interactive)
+        interactive=1
+        shift
+        ;;
+      --all-tracks)
+        all_tracks=1
+        shift
+        ;;
+      --overwrite)
+        overwrite=1
+        shift
+        ;;
+      --dry-run)
+        dry_run=1
+        shift
+        ;;
+      --token)
+        require_value "$1" "${2:-}"
+        token="$2"
+        shift 2
+        ;;
+      --token-env)
+        require_value "$1" "${2:-}"
+        token_env="$2"
+        shift 2
+        ;;
+      --token-file)
+        require_value "$1" "${2:-}"
+        token_file="$2"
+        shift 2
+        ;;
+      --token-stdin)
+        token_stdin=1
+        shift
+        ;;
+      --per-page)
+        require_value "$1" "${2:-}"
+        per_page="$2"
+        shift 2
+        ;;
+      --api-base)
+        require_value "$1" "${2:-}"
+        api_base="${2%/}"
+        shift 2
+        ;;
+      --keep-work-dir)
+        keep_work_dir=1
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      --version)
+        printf 'vimeo-vtt %s\n' "$VERSION"
+        exit 0
+        ;;
+      *)
+        die "Unknown option: $1. Use --help for usage."
+        ;;
+    esac
+  done
+}
+
+prompt_required() {
+  local label="$1"
+  local value=""
+  read -r -p "$label: " value
+  [[ -n "$value" ]] || die "$label is required"
+  printf '%s' "$value"
+}
+
+prompt_default() {
+  local label="$1"
+  local default="$2"
+  local value=""
+  read -r -p "$label [$default]: " value
+  printf '%s' "${value:-$default}"
+}
+
+prompt_secret() {
+  local label="$1"
+  local value=""
+  read -r -s -p "$label: " value
+  printf '\n'
+  [[ -n "$value" ]] || die "$label is required"
+  printf '%s' "$value"
+}
+
+apply_interactive_prompts() {
+  [[ "$interactive" -eq 1 ]] || return 0
+  [[ -t 0 ]] || die "--interactive requires a TTY"
+
+  info "Vimeo folder VTT downloader"
+  info ""
+
+  if [[ -z "$folder_id" ]]; then
+    folder_id="$(prompt_required "Vimeo folder/project ID")"
+  fi
+
+  user_id="$(prompt_default "Vimeo user ID" "$user_id")"
+  output_dir="$(prompt_default "Output directory" "$output_dir")"
+
+  if [[ "$all_tracks" -eq 0 ]]; then
+    language="$(prompt_default "Caption language" "$language")"
+  fi
+}
+
+validate_segment() {
+  local name="$1"
+  local value="$2"
+  [[ -n "$value" ]] || die "$name is required"
+  case "$value" in
+    *[[:space:]/]*)
+      die "$name must not contain spaces or slashes: $value"
+      ;;
+  esac
+}
+
+validate_config() {
+  validate_segment "folder ID" "$folder_id"
+  validate_segment "user ID" "$user_id"
+
+  [[ -n "$output_dir" ]] || die "Output directory is required"
+  [[ "$per_page" =~ ^[0-9]+$ ]] || die "--per-page must be a number"
+  (( per_page >= 1 && per_page <= 100 )) || die "--per-page must be between 1 and 100"
+
+  if [[ "$all_tracks" -eq 0 ]]; then
+    [[ -n "$language" ]] || die "Language is required unless --all-tracks is used"
+  fi
+}
+
+trim_token() {
+  sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+}
+
+resolve_token() {
+  if [[ -n "$token" ]]; then
+    return 0
+  fi
+
+  if [[ -n "$token_file" ]]; then
+    [[ -f "$token_file" ]] || die "Token file does not exist: $token_file"
+    token="$(trim_token < "$token_file")"
+  elif [[ "$token_stdin" -eq 1 ]]; then
+    token="$(trim_token)"
+  elif [[ -n "${!token_env:-}" ]]; then
+    token="${!token_env}"
+  elif [[ "$interactive" -eq 1 ]]; then
+    token="$(prompt_secret "Vimeo access token")"
+  else
+    die "Vimeo access token is required. Set $token_env, use --token-file, --token-stdin, or run --interactive."
+  fi
+
+  [[ -n "$token" ]] || die "Vimeo access token is empty"
+}
+
+setup() {
+  need_cmd curl
+  need_cmd jq
+  need_cmd sed
+  need_cmd mktemp
+
+  mkdir -p "$output_dir" || die "Could not create output directory: $output_dir"
+  work_dir="$(mktemp -d "${TMPDIR:-/tmp}/vimeo-vtt.XXXXXX")"
+  videos_file="$work_dir/videos.jsonl"
+  : > "$videos_file"
+
+  if [[ "$keep_work_dir" -eq 0 ]]; then
+    trap 'rm -rf "$work_dir"' EXIT
+  else
+    trap 'warn "kept work dir: '"$work_dir"'"' EXIT
+  fi
+}
+
+api_get() {
+  local url="$1"
+  local out="$2"
+  local label="$3"
+
+  curl -fsS \
+    -H "Authorization: Bearer $token" \
+    -H "Accept: application/vnd.vimeo.*+json;version=3.4" \
+    "$url" \
+    -o "$out" || die "Vimeo API request failed while fetching $label"
+}
+
+folder_videos_url() {
+  local page="$1"
+  local encoded_fields
+  encoded_fields="uri,name"
+
+  if [[ "$user_id" == "me" ]]; then
+    printf '%s/me/projects/%s/videos?per_page=%s&page=%s&fields=%s' \
+      "$api_base" "$folder_id" "$per_page" "$page" "$encoded_fields"
+  else
+    printf '%s/users/%s/projects/%s/videos?per_page=%s&page=%s&fields=%s' \
+      "$api_base" "$user_id" "$folder_id" "$per_page" "$page" "$encoded_fields"
+  fi
+}
+
+normalize_next_url() {
+  local next="$1"
+  if [[ "$next" == http://* || "$next" == https://* ]]; then
+    printf '%s' "$next"
+  elif [[ -n "$next" ]]; then
+    printf '%s%s' "$api_base" "$next"
+  fi
+}
+
+fetch_folder_videos() {
+  local page=1
+  local url
+  local json_file
+  local next
+  local count
+
+  url="$(folder_videos_url "$page")"
+
+  while [[ -n "$url" ]]; do
+    json_file="$work_dir/videos-page-$page.json"
+    api_get "$url" "$json_file" "folder video list page $page"
+
+    jq -c '
+      .data[]?
+      | select(.uri != null)
+      | {id: (.uri | split("/")[-1]), title: (.name // "")}
+    ' "$json_file" >> "$videos_file" || die "Could not parse Vimeo video list"
+
+    count="$(jq -r '.data | length' "$json_file")"
+    next="$(jq -r '.paging.next // empty' "$json_file")"
+    url="$(normalize_next_url "$next")"
+    info "fetched page $page ($count videos)"
+
+    page=$((page + 1))
+  done
+
+  total_videos="$(wc -l < "$videos_file" | tr -d ' ')"
+  [[ "$total_videos" -gt 0 ]] || die "No videos found in this folder, or the token cannot access it"
+}
+
+safe_name() {
+  local raw="$1"
+  local fallback="$2"
+  local cleaned
+
+  cleaned="$(printf '%s' "$raw" \
+    | sed -E 's#[/\\:*?"<>|]+#-#g; s#[[:space:]]+#-#g; s#-+#-#g; s#^-+##; s#-+$##')"
+
+  if [[ -z "$cleaned" ]]; then
+    cleaned="$fallback"
+  fi
+
+  printf '%s' "$cleaned"
+}
+
+texttracks_url() {
+  local video_id="$1"
+  printf '%s/videos/%s/texttracks?include_transcript=true&per_page=100&fields=id,link,language,type' \
+    "$api_base" "$video_id"
+}
+
+fetch_texttracks() {
+  local video_id="$1"
+  local out="$work_dir/texttracks-$video_id.json"
+
+  api_get "$(texttracks_url "$video_id")" "$out" "texttracks for video $video_id"
+  printf '%s' "$out"
+}
+
+select_tracks() {
+  local texttracks_file="$1"
+
+  if [[ "$all_tracks" -eq 1 ]]; then
+    jq -c '
+      .data[]?
+      | select((.type == "captions" or .type == "subtitles") and ((.link // "") != ""))
+      | {
+          id: ((.id // "unknown") | tostring),
+          language: (.language // "unknown"),
+          type: (.type // "texttrack"),
+          link: .link
+        }
+    ' "$texttracks_file"
+  else
+    jq -c --arg lang "$language" '
+      [
+        .data[]?
+        | select((.type == "captions" or .type == "subtitles") and ((.link // "") != ""))
+        | select(((.language // "") | ascii_downcase | startswith($lang | ascii_downcase)))
+        | {
+            id: ((.id // "unknown") | tostring),
+            language: (.language // "unknown"),
+            type: (.type // "texttrack"),
+            link: .link
+          }
+      ][0] // empty
+    ' "$texttracks_file"
+  fi
+}
+
+track_output_path() {
+  local video_id="$1"
+  local title="$2"
+  local track_json="$3"
+  local base
+  local suffix=""
+  local track_language
+  local track_type
+  local track_id
+
+  base="$(safe_name "$title" "vimeo-video")--$video_id"
+
+  if [[ "$all_tracks" -eq 1 ]]; then
+    track_language="$(jq -r '.language' <<< "$track_json")"
+    track_type="$(jq -r '.type' <<< "$track_json")"
+    track_id="$(jq -r '.id' <<< "$track_json")"
+    suffix="--$(safe_name "$track_language" "unknown-language")--$(safe_name "$track_type" "texttrack")--$(safe_name "$track_id" "unknown-id")"
+  fi
+
+  printf '%s/%s%s.vtt' "$output_dir" "$base" "$suffix"
+}
+
+download_track() {
+  local link="$1"
+  local output_file="$2"
+  local tmp_file="$output_file.download"
+
+  if [[ "$dry_run" -eq 1 ]]; then
+    info "would save: $output_file"
+    return 0
+  fi
+
+  if [[ -e "$output_file" && "$overwrite" -eq 0 ]]; then
+    warn "skip existing: $output_file"
+    skipped=$((skipped + 1))
+    return 0
+  fi
+
+  curl -fsSL "$link" -o "$tmp_file" || die "VTT download failed: $output_file"
+  mv "$tmp_file" "$output_file"
+  info "${GREEN}saved:${RESET} $output_file"
+  downloaded=$((downloaded + 1))
+}
+
+process_video() {
+  local video_json="$1"
+  local video_id
+  local title
+  local texttracks_file
+  local tracks
+  local track_count
+  local track_json
+  local link
+  local output_file
+
+  video_id="$(jq -r '.id' <<< "$video_json")"
+  title="$(jq -r '.title' <<< "$video_json")"
+  texttracks_file="$(fetch_texttracks "$video_id")"
+  tracks="$(select_tracks "$texttracks_file")"
+
+  if [[ -z "$tracks" ]]; then
+    if [[ "$all_tracks" -eq 1 ]]; then
+      warn "skip: $video_id (no VTT tracks)"
+    else
+      warn "skip: $video_id (no $language VTT track)"
+    fi
+    skipped=$((skipped + 1))
+    return 0
+  fi
+
+  track_count="$(printf '%s\n' "$tracks" | sed '/^[[:space:]]*$/d' | wc -l | tr -d ' ')"
+  info "${CYAN}video:${RESET} $video_id ($track_count track(s))"
+
+  while IFS= read -r track_json; do
+    [[ -n "$track_json" ]] || continue
+    link="$(jq -r '.link' <<< "$track_json")"
+    output_file="$(track_output_path "$video_id" "$title" "$track_json")"
+    download_track "$link" "$output_file"
+  done <<< "$tracks"
+}
+
+download_all() {
+  local video_json
+
+  info ""
+  info "Found $total_videos video(s)."
+  info "Output: $output_dir"
+  if [[ "$all_tracks" -eq 1 ]]; then
+    info "Track selection: all caption/subtitle tracks"
+  else
+    info "Track selection: language prefix '$language'"
+  fi
+  info ""
+
+  while IFS= read -r video_json; do
+    [[ -n "$video_json" ]] || continue
+    if ! process_video "$video_json"; then
+      failed=$((failed + 1))
+    fi
+  done < "$videos_file"
+}
+
+print_summary() {
+  info ""
+  info "Summary"
+  info "  videos     : $total_videos"
+  info "  downloaded : $downloaded"
+  info "  skipped    : $skipped"
+  info "  failed     : $failed"
+  info "  output     : $output_dir"
+
+  if [[ "$failed" -gt 0 ]]; then
+    exit 1
+  fi
+}
+
+main() {
+  parse_args "$@"
+  apply_interactive_prompts
+  validate_config
+  resolve_token
+  setup
+  fetch_folder_videos
+  download_all
+  print_summary
+}
+
+main "$@"
