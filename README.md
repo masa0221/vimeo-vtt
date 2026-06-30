@@ -28,6 +28,21 @@ brew install --HEAD masa0221/tap/vimeo-vtt
 
 Homebrew installs `jq` automatically.
 
+## Vimeo access token
+
+`vimeo-vtt` needs a Vimeo access token because it reads folder video metadata
+and text track download links through the Vimeo API.
+
+Create or manage a Vimeo API app from the official [Vimeo Developer Apps
+page](https://developer.vimeo.com/apps), then generate an access token for that
+app. Vimeo's official [API authentication
+guide](https://developer.vimeo.com/api/authentication) explains how access
+tokens work and which scopes to grant.
+
+Make sure the token can access the target folder and videos. For private
+folders or private videos, the token must belong to a Vimeo account that has
+permission to view them.
+
 ## Usage
 
 Interactive mode:
